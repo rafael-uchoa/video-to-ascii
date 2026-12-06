@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Video to ASCII</title>
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;background:#0a0a0b;color:#cfccc4;
+  font:13px/1 ui-monospace,"Cascadia Mono","SF Mono",Menlo,Consolas,monospace}
+#stage{flex:1;min-height:0;display:grid;place-items:center;overflow:hidden;padding:12px}
+#stage.drop{outline:2px dashed #ffb454;outline-offset:-8px}
+canvas{display:block}
+#bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 14px;border-top:1px solid #1e1e21}
+button{font:inherit;color:inherit;background:none;border:1px solid #2a2a2e;border-radius:6px;height:32px;padding:0 12px;cursor:pointer}
+button:hover{border-color:#6b6963}
+button:disabled,input:disabled{opacity:.4;cursor:default}
+:focus-visible{outline:2px solid #ffb454;outline-offset:2px}
+input[type=range]{margin:0;accent-color:#ffb454}
+#play{width:32px;padding:0}
+#seek{flex:1;min-width:120px}
+#time{color:#86837b;font-variant-numeric:tabular-nums;white-space:nowrap}
+#detail{display:flex;align-items:center;gap:8px;margin-left:auto;color:#86837b}
+#cols{width:120px}
+#export{background:#ffb454;border-color:#ffb454;color:#1a1206;font-weight:700;min-width:84px}
+#export.rec{background:#e5484d;border-color:#e5484d;color:#fff}
+</style>
+</head>
+<body>
+<main id="stage"><canvas id="out"></canvas></main>
+<div id="bar">
+  <button id="open">Open</button>
+  <button id="play" aria-label="Pause">❚❚</button>
+  <input type="range" id="seek" min="0" max="1000" value="0" aria-label="Seek" hidden>
+  <span id="time"></span>
+  <label id="detail">Detail <input type="range" id="cols" min="60" max="240" step="2" value="120"></label>
+  <button id="export">Export</button>
+</div>
+<video id="video" playsinline muted loop hidden></video>
+<input type="file" id="file" accept="video/*" hidden>
+
+<script>
+(() => {
+'use strict';
+const $ = id => document.getElementById(id);
+const stage = $('stage'), out = $('out'), video = $('video'), timeEl = $('time'), exportBtn = $('export');
+const gl = out.getContext('webgl2', { antialias: false, alpha: false });
+if (!gl) { stage.textContent = 'This browser does not support WebGL 2.'; return; }
+
+/* ── shaders ──────────────────────────────────────────────────────────────
+   demo  : ray-marched donut, shown until a video is opened
+   cells : one pixel per character cell → rgb = average colour, a = glyph index.
+           Each cell is sampled on a 2×3 grid and matched to the glyph whose ink
+           has the nearest shape, so edges become _ / | 7 rather than a density.
+   paint : full-resolution pass that stamps each cell's glyph from the atlas. */
+const VS = `#version 300 es
+void main(){ vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(p * 2. - 1., 0, 1); }`;
+
+const FS_DEMO = `#version 300 es
+precision highp float;
+uniform float uT; uniform vec2 uRes; out vec4 o;
+const float R = 1., r = .44, FY = -1.7;
+const vec3 L = normalize(vec3(-.7, .62, .35));
+mat3 M; float bob;
+float sd(vec3 p){ p.y -= bob; p = M * p; return length(vec2(length(p.xz) - R, p.y)) - r; }
+float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float shadow(vec3 p, float k){
+  float res = 1., t = .03;
+  for (int i = 0; i < 32; i++){
+    float h = sd(p + L * t);
+    if (h < .002) return 0.;
+    res = min(res, k * h / t); t += max(h, .03);
+    if (t > 8.) break;
+  }
+  return smoothstep(0., 1., res);
+}
+void main(){
+  float a = .6 + .3 * sin(uT * 2.), b = 3.14 + uT, ca = cos(a), sa = sin(a), cb = cos(b), sb = sin(b);
+  M = mat3(cb, sa * sb, -ca * sb,  0., ca, sa,  sb, -sa * cb, ca * cb);
+  bob = .08 * sin(uT * 1.3);
+  vec2 uv = (gl_FragCoord.xy * 2. - uRes) / uRes.y; uv.y = -uv.y;
+  vec3 ro = vec3(0, 1.9, 4.7), fw = normalize(vec3(0, -.3, 0) - ro);
+  vec3 rt = normalize(cross(fw, vec3(0, 1, 0))), up = cross(rt, fw);
+  vec3 rd = normalize(fw * 2.8 + rt * uv.x + up * uv.y), col = vec3(0);
+  float t = 0.; bool hit = false;
+  for (int i = 0; i < 64; i++){
+    float h = sd(ro + rd * t);
+    if (h < .0015){ hit = true; break; }
+    t += h; if (t > 12.) break;
+  }
+  if (hit){
+    vec3 p = ro + rd * t, q = M * (p - vec3(0, bob, 0));
+    float len = length(q.xz);
+    vec3 n = normalize(q - vec3(q.x, 0, q.z) / len * R) * M;
+    float uA = atan(q.z, q.x), vA = atan(q.y, len - R);
+    vec3 alb; float sk, shin;
+    if (q.y > .10 + .09 * sin(uA * 5.) + .05 * sin(uA * 11. + 1.7)){        // glaze + sprinkles
+      alb = vec3(.95, .36, .58); sk = .85; shin = 48.;
+      vec2 g = (vec2(uA, vA) / 6.2831853 + .5) * vec2(26, 12), id = floor(g);
+      float h1 = hash(id), h2 = hash(id + vec2(17.3, 5.1)), th = hash(id + vec2(3.7, 41.9)) * 3.14159;
+      vec2 l = g - id - .5 + (vec2(h1, h2) - .5) * .3;
+      vec2 e = vec2(l.x * cos(th) + l.y * sin(th), l.y * cos(th) - l.x * sin(th));
+      if (h1 > .3 && e.x * e.x / .1156 + e.y * e.y / .0144 < 1.){
+        alb = .6 + .4 * cos(6.2831853 * (h2 + vec3(0, .33, .67))); sk = .3;
+      }
+    } else { alb = vec3(.78, .52, .27) * (.9 + .1 * sin(vA * 2.)); sk = .06; shin = 8.; }
+    float ndl = max(dot(n, L), 0.), s = ndl > 0. ? shadow(p + n * .02, 10.) : 0.;
+    float spec = pow(max(dot(n, normalize(L - rd)), 0.), shin) * sk * s;
+    float fres = pow(1. - max(dot(n, -rd), 0.), 3.) * .1;
+    col = alb * (.10 + .08 * n.y + .82 * ndl * s) + spec + fres;
+  } else if (rd.y < 0.){                                                      // table
+    vec3 p = ro + rd * ((FY - ro.y) / rd.y);
+    float pool = 1. - smoothstep(.8, 3.6, length(p.xz));
+    if (pool > .003) col = vec3(.20, .19, .25) * pool * (.06 + .94 * L.y * shadow(p + vec3(0, .01, 0), 6.));
+  }
+  o = vec4(sqrt(clamp(col, 0., 1.)), 1);
+}`;
+
+const FS_CELLS = `#version 300 es
+precision highp float;
+uniform sampler2D uSrc, uVec; uniform vec2 uGrid; uniform float uLod; out vec4 o;
+void main(){
+  vec2 cell = floor(gl_FragCoord.xy);
+  vec3 sum = vec3(0); float v[6]; float mx = 0.;
+  for (int j = 0; j < 3; j++) for (int i = 0; i < 2; i++){
+    vec3 c = textureLod(uSrc, (cell + (vec2(i, j) + .5) / vec2(2, 3)) / uGrid, uLod).rgb;
+    sum += c;
+    float l = .6 * dot(c, vec3(.2126, .7152, .0722)) + .4 * max(c.r, max(c.g, c.b));
+    l = clamp((l - .5) * 1.15 + .5, 0., 1.);
+    v[j * 2 + i] = l; mx = max(mx, l);
+  }
+  if (mx > 0.) for (int k = 0; k < 6; k++) v[k] = v[k] * v[k] / mx;          // sharpen edges inside the cell
+  vec3 va = vec3(v[0], v[1], v[2]), vb = vec3(v[3], v[4], v[5]);
+  float best = 0., bd = 1e9;
+  for (int g = 0; g < 95; g++){
+    vec3 da = texelFetch(uVec, ivec2(g, 0), 0).rgb - va, db = texelFetch(uVec, ivec2(g, 1), 0).rgb - vb;
+    float d = dot(da, da) + dot(db, db);
+    if (d < bd){ bd = d; best = float(g); }
+  }
+  o = vec4(sum / 6., best / 255.);
+}`;
+
+const FS_PAINT = `#version 300 es
+precision highp float;
+uniform sampler2D uCells, uAtlas; uniform vec2 uCell; uniform float uH; out vec4 o;
+void main(){
+  ivec2 px = ivec2(gl_FragCoord.x, uH - gl_FragCoord.y), cs = ivec2(uCell), cell = px / cs, at = px - cell * cs;
+  vec4 c = texelFetch(uCells, cell, 0);
+  int g = int(c.a * 255. + .5);
+  float ink = texelFetch(uAtlas, ivec2((g & 15) * cs.x + at.x, (g >> 4) * cs.y + at.y), 0).r;
+  float m = max(max(c.r, c.g), max(c.b, 1. / 255.));
+  vec3 fg = min(c.rgb * min(3., .6 + .4 / m), 1.);                            // the glyph carries the darkness
+  o = vec4(mix(vec3(.04, .04, .047) + c.rgb * .15, fg, ink), 1);
+}`;
+
+function program(fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, VS], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+const U = (p, n) => gl.getUniformLocation(p, n);
+function texture(unit, min) {
+  const t = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, min);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, min === gl.NEAREST ? gl.NEAREST : gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return t;
+}
+function target(tex) {
+  const f = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  return f;
+}
+
+const DW = 640, DH = 360;
+const pDemo = program(FS_DEMO), pCells = program(FS_CELLS), pPaint = program(FS_PAINT);
+const uT = U(pDemo, 'uT'), uGrid = U(pCells, 'uGrid'), uLod = U(pCells, 'uLod'), uCell = U(pPaint, 'uCell'), uH = U(pPaint, 'uH');
+gl.useProgram(pDemo); gl.uniform2f(U(pDemo, 'uRes'), DW, DH);
+gl.useProgram(pCells); gl.uniform1i(U(pCells, 'uSrc'), 0); gl.uniform1i(U(pCells, 'uVec'), 1);
+gl.useProgram(pPaint); gl.uniform1i(U(pPaint, 'uCells'), 2); gl.uniform1i(U(pPaint, 'uAtlas'), 3);
+
+// texture units: 0 = source frame (video or demo), 1 = glyph shapes, 2 = cells, 3 = glyph atlas
+const vidTex = texture(0, gl.LINEAR_MIPMAP_LINEAR);
+const demoTex = texture(0, gl.LINEAR_MIPMAP_LINEAR);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, DW, DH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+const demoFbo = target(demoTex);
+texture(1, gl.NEAREST);
+const cellsTex = texture(2, gl.NEAREST);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+const cellsFbo = target(cellsTex);
+texture(3, gl.NEAREST);
+
+/* ── glyphs ─────────────────────────────────────────────────────────────── */
+const CHARS = Array.from({ length: 95 }, (_, i) => String.fromCharCode(32 + i));
+const FONT = '"Cascadia Mono","JetBrains Mono","SF Mono",Menlo,Consolas,"DejaVu Sans Mono",monospace';
+const gc = document.createElement('canvas'), g2 = gc.getContext('2d', { willReadFrequently: true });
+g2.font = `700 100px ${FONT}`;
+const ADV = g2.measureText('M').width / 100 || 0.6;
+
+function rasterGlyphs(w, h) {                       // 16×6 sheet of w×h cells, white on black
+  gc.width = 16 * w; gc.height = 6 * h;
+  g2.fillStyle = '#000'; g2.fillRect(0, 0, gc.width, gc.height);
+  const fs = w / ADV;
+  g2.font = `700 ${fs}px ${FONT}`; g2.textBaseline = 'alphabetic'; g2.fillStyle = '#fff';
+  const m = g2.measureText('Mg');
+  const by = (h + (m.fontBoundingBoxAscent ?? fs * 0.8) - (m.fontBoundingBoxDescent ?? fs * 0.2)) / 2;
+  CHARS.forEach((c, i) => {
+    const x = (i & 15) * w, y = (i >> 4) * h;
+    g2.save(); g2.beginPath(); g2.rect(x, y, w, h); g2.clip(); g2.fillText(c, x, y + by); g2.restore();
+  });
+}
+{ // shape vectors: ink coverage of each glyph on a 2×3 grid, scaled so the densest region is 1
+  rasterGlyphs(18, 36);
+  const d = g2.getImageData(0, 0, gc.width, gc.height).data, cov = new Float32Array(95 * 6);
+  let mx = 0;
+  for (let g = 0; g < 95; g++) for (let k = 0; k < 6; k++) {
+    const x0 = (g & 15) * 18 + (k & 1) * 9, y0 = (g >> 4) * 36 + (k >> 1) * 12;
+    let s = 0;
+    for (let y = 0; y < 12; y++) for (let x = 0; x < 9; x++) s += d[((y0 + y) * gc.width + x0 + x) * 4];
+    cov[g * 6 + k] = s; if (s > mx) mx = s;
+  }
+  const px = new Uint8Array(95 * 2 * 4);
+  for (let g = 0; g < 95; g++) for (let k = 0; k < 6; k++) px[((k / 3 | 0) * 95 + g) * 4 + k % 3] = cov[g * 6 + k] / mx * 255 + 0.5;
+  gl.activeTexture(gl.TEXTURE1);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 95, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, px);
+}
+
+/* ── state + layout ─────────────────────────────────────────────────────── */
+let demo = true, demoPaused = false, dirty = true, fresh = false, time = 0, last = 0;
+let cols = 120, rows = 34, cw = 0, lod = 0, srcW = DW, srcH = DH;
+let rec = null, recStart = 0, fileUrl = null, msgUntil = 0;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+function layout() {
+  const dpr = devicePixelRatio || 1, sw = stage.clientWidth - 24, sh = stage.clientHeight - 24;
+  rows = Math.max(1, Math.round(cols * srcH / srcW / 2));
+  // on screen: whole device pixels per cell so glyphs stay crisp; while exporting: a fixed ~1080p-class size
+  const c = rec ? clamp(Math.floor(Math.min(1920 / cols, 1920 / (rows * 2))), 4, 48)
+                : clamp(Math.floor(Math.min(sw * dpr / cols, sh * dpr / (rows * 2))), 3, 48);
+  const W = cols * c, H = rows * c * 2;
+  if (out.width !== W || out.height !== H) { out.width = W; out.height = H; }
+  const s = Math.min(1 / dpr, sw / W, sh / H);
+  out.style.width = W * s + 'px'; out.style.height = H * s + 'px';
+  if (c !== cw) {
+    cw = c; rasterGlyphs(cw, cw * 2);
+    gl.activeTexture(gl.TEXTURE3);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, gc);
+  }
+  gl.activeTexture(gl.TEXTURE2);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, cols, rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  lod = Math.max(0, Math.log2(Math.max(srcW / (cols * 2), srcH / (rows * 3))));
+  dirty = true;
+}
+
+function draw() {
+  gl.activeTexture(gl.TEXTURE0);
+  if (demo) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, demoFbo); gl.viewport(0, 0, DW, DH);
+    gl.useProgram(pDemo); gl.uniform1f(uT, time); gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindTexture(gl.TEXTURE_2D, demoTex);
+  } else {
+    gl.bindTexture(gl.TEXTURE_2D, vidTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+  }
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, cellsFbo); gl.viewport(0, 0, cols, rows);
+  gl.useProgram(pCells); gl.uniform2f(uGrid, cols, rows); gl.uniform1f(uLod, lod); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, out.width, out.height);
+  gl.useProgram(pPaint); gl.uniform2f(uCell, cw, cw * 2); gl.uniform1f(uH, out.height); gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+/* ── video ──────────────────────────────────────────────────────────────── */
+const hasRVFC = 'requestVideoFrameCallback' in video;
+if (hasRVFC) { const onFrame = () => { fresh = true; video.requestVideoFrameCallback(onFrame); }; video.requestVideoFrameCallback(onFrame); }
+const fmt = s => { s = Math.max(0, s | 0); return (s / 60 | 0) + ':' + String(s % 60).padStart(2, '0'); };
+function say(text) { timeEl.textContent = text; msgUntil = performance.now() + 3000; }
+function setSource(isDemo, w, h) {
+  demo = isDemo; srcW = w; srcH = h;
+  $('seek').hidden = isDemo; if (isDemo) timeEl.textContent = '';
+  syncPlay(); layout();
+}
+function openFile(file) {
+  if (!file || rec) return;
+  if (fileUrl) URL.revokeObjectURL(fileUrl);
+  fileUrl = URL.createObjectURL(file);
+  video.src = fileUrl; video.play().catch(() => {});
+}
+video.onloadedmetadata = () => setSource(false, video.videoWidth, video.videoHeight);
+video.onerror = () => { if (!video.getAttribute('src')) return; setSource(true, DW, DH); say("Can't play this file"); };
+video.onplay = video.onpause = syncPlay;
+function syncPlay() {
+  const on = demo ? !demoPaused : !video.paused;
+  $('play').textContent = on ? '❚❚' : '▶'; $('play').setAttribute('aria-label', on ? 'Pause' : 'Play');
+}
+function togglePlay() {
+  if (demo) { demoPaused = !demoPaused; syncPlay(); }
+  else if (video.paused) video.play().catch(() => {}); else video.pause();
+}
+
+/* ── export: records the canvas (plus the clip's audio) in real time ───── */
+function startExport() {
+  const mime = window.MediaRecorder && ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm']
+    .find(m => MediaRecorder.isTypeSupported(m));
+  if (!mime) { say('Export is not supported here'); return; }
+  const stream = out.captureStream(30), chunks = [];
+  if (!demo) try { video.captureStream().getAudioTracks().forEach(t => stream.addTrack(t)); } catch {}
+  rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 12e6 });
+  rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  rec.onstop = () => {
+    rec = null; exportBtn.classList.remove('rec'); exportBtn.textContent = 'Export';
+    $('open').disabled = $('cols').disabled = false;
+    if (!demo) { video.loop = true; video.play().catch(() => {}); }
+    layout();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob(chunks, { type: mime.split(';')[0] }));
+    a.download = 'ascii.' + (mime.startsWith('video/mp4') ? 'mp4' : 'webm');
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  };
+  exportBtn.classList.add('rec'); $('open').disabled = $('cols').disabled = true;
+  layout();                                         // switch to export resolution before the first frame
+  if (!demo) { video.loop = false; video.currentTime = 0; video.addEventListener('ended', stopExport, { once: true }); video.play().catch(() => {}); }
+  recStart = performance.now(); rec.start(250);
+}
+function stopExport() {
+  video.removeEventListener('ended', stopExport);
+  if (rec && rec.state !== 'inactive') rec.stop();
+}
+
+/* ── controls ───────────────────────────────────────────────────────────── */
+$('open').onclick = () => $('file').click();
+$('file').onchange = e => { openFile(e.target.files[0]); e.target.value = ''; };
+$('play').onclick = togglePlay;
+$('seek').oninput = e => { if (video.duration) video.currentTime = e.target.value / 1000 * video.duration; };
+$('cols').oninput = e => { cols = +e.target.value; layout(); };
+exportBtn.onclick = () => (rec ? stopExport() : startExport());
+addEventListener('keydown', e => {
+  if (e.code !== 'Space' || /^(INPUT|BUTTON)$/.test(e.target.tagName)) return;
+  e.preventDefault(); togglePlay();
+});
+addEventListener('dragover', e => { e.preventDefault(); stage.classList.add('drop'); });
+addEventListener('dragleave', e => { if (!e.relatedTarget) stage.classList.remove('drop'); });
+addEventListener('drop', e => { e.preventDefault(); stage.classList.remove('drop'); openFile(e.dataTransfer.files[0]); });
+new ResizeObserver(layout).observe(stage);
+
+/* ── loop: only redraws when there is a new frame to show ──────────────── */
+function tick(now) {
+  requestAnimationFrame(tick);
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (rec) exportBtn.textContent = 'Stop ' + fmt((now - recStart) / 1000);
+  if (msgUntil && now > msgUntil) { msgUntil = 0; if (demo) timeEl.textContent = ''; }
+  if (demo) {
+    if (!demoPaused) { time += dt; dirty = true; }
+  } else {
+    if (video.readyState < 2) return;
+    if (fresh || (!hasRVFC && !video.paused)) dirty = true;
+    fresh = false;
+    if (video.duration) {
+      if (!video.seeking) $('seek').value = video.currentTime / video.duration * 1000;
+      const t = fmt(video.currentTime) + ' / ' + fmt(video.duration);
+      if (now > msgUntil && timeEl.textContent !== t) timeEl.textContent = t;
+    }
+  }
+  if (!dirty) return;
+  dirty = false; draw();
+}
+layout();
+requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
